@@ -1,0 +1,1 @@
+Personal notes and experiments for [Deep Learning From Scratch 5 (ゼロから作る Deep Learning 5)](https://github.com/oreilly-japan/deep-learning-from-scratch-5)
