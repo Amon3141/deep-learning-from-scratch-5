@@ -1,10 +1,10 @@
-import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
-import torchvision
-from torchvision import datasets, transforms
+
+"""
+VAE (Variational Autoencoder)
+"""
 
 class Encoder(nn.Module):
     def __init__(self, input_dim, hidden_dim, latent_dim):
