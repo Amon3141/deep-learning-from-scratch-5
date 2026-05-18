@@ -58,7 +58,7 @@ class ConvBlock(nn.Module):
         return y
 
 class UNet(nn.Module):
-    def __init__(self, in_ch=1, time_embed_dim=100):
+    def __init__(self, in_ch=1, time_embed_dim=100, num_labels=None):
         super().__init__()
         self.time_embed_dim = time_embed_dim
         
@@ -71,9 +71,15 @@ class UNet(nn.Module):
         
         self.maxpool = nn.MaxPool2d(2)
         self.upsample = nn.Upsample(scale_factor=2, mode='bilinear')
+        
+        if num_labels is not None:
+            self.label_emb = nn.Embedding(num_labels, time_embed_dim)
     
-    def forward(self, x, timesteps):
+    def forward(self, x, timesteps, labels=None):
         v = pos_encoding(timesteps, self.time_embed_dim, x.device)
+        
+        if labels is not None and hasattr(self, "label_emb"):
+            v += self.label_emb(labels)
         
         x1 = self.down1(x, v)
         x = self.maxpool(x1)
@@ -104,6 +110,27 @@ class UNet(nn.Module):
 #   q(x_t | x_0) = N(x_t; sqrt(α_t^{bar})x_{t-1}, (1 - α_t^{bar})I)
 #   where α_t^{bar} = {α_t}{α_{t-1}}...{α_0}, α_t = 1 - β_t
 
+# CFG (Classifier-Free Guidance)
+#   In reality, we often want to predict p(x | y) where y is condition
+#   We can do so by using the following expansion:
+#     log p(x | y) = log p(x) + log p(y | x) - log p(y)
+#                  = log p(x) + log p(y | x)
+#   Since, in DDPM, the score function ∇_x log p(x) is constant times the noise ε,
+#   it is mathematically equivalent to predict the noise and score in DDPM.
+#   Thus, we can add a noise ε ~= ∇_x log p(x | y) in the denoising process to achieve
+#   the conditional diffusion model.
+#   In practice, we want to control the contribution of the classifier term log p(y | x)
+#   by a multiplier γ, so we will use
+#     ∇_x log p(x | y) ~= ∇_x log p(x) + γ(∇_x log p(y | x))
+#                       = ∇_x log p(x) + γ(∇_x log p(x | y) - ∇_x log p(x))
+#   Here, we can use a single neural network NN_θ to obtain:
+#     unconditional noise: s_θ(x, t, ∅) = ε_uncond ~= ∇_x log p(x)
+#       conditional noise: s_θ(x, t, y) = ε_cond   ~= ∇_x log p(x | y)
+#   and calculate the noise ε we apply by: ε_uncond + γ(ε_cond - ε_uncond)
+#
+#   Applying CFG produces better results because it balances image naturalness
+#   (via ε_uncond) with condition conformance (via ε_cond).
+
 class Diffuser:
     def __init__(self, num_timesteps=1000, beta_start=0.0001, beta_end=0.02, device='cpu'):
         self.num_timesteps = num_timesteps
@@ -125,7 +152,7 @@ class Diffuser:
         x_t = torch.sqrt(alpha_bar) * x_0 + torch.sqrt(1 - alpha_bar) * noise
         return x_t, noise
     
-    def denoise(self, model, x, t):
+    def denoise(self, model, x, t, labels, gamma):
         T = self.num_timesteps
         assert (1 <= t).all() and (t <= T).all()
         t_idx = t - 1
@@ -141,12 +168,14 @@ class Diffuser:
         
         model.eval()
         with torch.no_grad():
-            eps = model(x, t)
+            eps_uncond = model(x, t)
+            eps_cond = model(x, t, labels)
+            eps = eps_uncond + gamma * (eps_cond - eps_uncond)
         model.train()
         
         noise = torch.randn_like(x, device=self.device) # noise.shape = (N, C, H, W)
         noise[t == 1] = 0
         
         mu = (x - ((1 - alpha) / torch.sqrt(1 - alpha_bar)) * eps) / torch.sqrt(alpha)
-        std = torch.sqt((1 - alpha) * (1 - alpha_bar_prev) / (1 - alpha_bar))
+        std = torch.sqrt((1 - alpha) * (1 - alpha_bar_prev) / (1 - alpha_bar))
         return mu + std * noise
